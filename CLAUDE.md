@@ -16,7 +16,7 @@ Le détail de chaque workflow (inputs, contrôles, pièges) est dans `.claude/ru
 
 | Workflow | Stack cible | Rule |
 |---|---|---|
-| `build-wordpress.yml` | WP avec thème Kryzaplate, Composer racine, smoke test et VPN opt-in | `build-wordpress.md` |
+| `build-wordpress.yml` | WP avec thème Kryzaplate, Composer racine, smoke test et VPN de secours opt-in | `build-wordpress.md` |
 | `build-wordpress-divi.yml` | WP avec Divi (pas de build front) | `build-wordpress.md` |
 | `build-vuejs.yml` | Vue.js + serveur Node PM2 | `build-node.md` |
 | `build-eclosion.yml` | Angular (legacy) | `build-node.md` |
@@ -47,7 +47,7 @@ Le détail de chaque workflow (inputs, contrôles, pièges) est dans `.claude/ru
   Pas de `actions/setup-node` : Node est géré par `nvm` sur le serveur cible, pas sur le runner.
 
 ### SSH
-- **`ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts`** dans un step dédié, **sans** `StrictHostKeyChecking=no` ensuite. Plus de bypass MITM silencieux.
+- **`ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts`** dans un step dédié, **sans** `StrictHostKeyChecking=no` ensuite. Plus de bypass MITM silencieux. 2 essais de 8 s sur tous les workflows de build : au-delà, l'IP du runner est bloquée et seule une relance (ou le VPN de secours de `build-wordpress.yml`) débloque.
 - **Heredoc SSH** : `bash -s -- "$ARG1" "$ARG2" <<'BASH' ... BASH` avec `set -euo pipefail`. Quoter le délimiteur (`'BASH'`) pour empêcher l'expansion locale des `$VAR` — les variables sont passées en arguments positionnels (`$1`, `$2`).
 - **Récupération du code** : toujours `git fetch --all --prune` puis `git reset --hard "origin/$BRANCH"`. Jamais `git pull` (non déterministe en présence de modifs locales).
 
