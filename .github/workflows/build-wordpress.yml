@@ -55,7 +55,7 @@ on:
         required: false
       SSH_PORT_PROD:
         required: false
-      # Servers that only accept the office IP: an OpenVPN profile tunnels the runner through it
+      # Used only when the server does not answer the runner directly (filtered runner IP, or server open to the office IP only)
       OPENVPN_CONFIG_STAGING:
         required: false
       OPENVPN_CONFIG_PROD:
@@ -108,19 +108,52 @@ jobs:
             echo "build_command=build" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Connexion OpenVPN
+      - name: Configuration de la clé SSH
+        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        with:
+          ssh-private-key: ${{ inputs.environment == 'staging' && secrets.SSH_PRIVATE_KEY_STAGING || secrets.SSH_PRIVATE_KEY_PROD }}
+
+      - name: Configuration des hôtes SSH connus
         shell: bash
         env:
           # An empty staging secret must not fall back to the production profile
           OPENVPN_CONFIG: ${{ inputs.environment == 'staging' && secrets.OPENVPN_CONFIG_STAGING || inputs.environment != 'staging' && secrets.OPENVPN_CONFIG_PROD || '' }}
+          SERVER_HOST: ${{ inputs.environment == 'staging' && secrets.SERVER_HOST_STAGING || secrets.SERVER_HOST_PROD }}
+          SSH_PORT: ${{ inputs.environment == 'staging' && (secrets.SSH_PORT_STAGING || '22') || (secrets.SSH_PORT_PROD || '22') }}
         run: |
-          if [ -z "$OPENVPN_CONFIG" ]; then
-            echo "Pas de profil OpenVPN pour cet environnement, connexion directe."
+          mkdir -p ~/.ssh
+          # $1: attempts, $2: timeout of each one
+          scan_keys() {
+            local attempt keys
+            for attempt in $(seq "$1"); do
+              keys="$(ssh-keyscan -T "$2" -p "${SSH_PORT:-22}" -H "$SERVER_HOST" 2>/dev/null || true)"
+              if [ -n "$keys" ]; then
+                echo "$keys" >> ~/.ssh/known_hosts
+                return 0
+              fi
+              if [ "$attempt" -lt "$1" ]; then sleep "${KEYSCAN_RETRY_DELAY:-3}"; fi
+            done
+            return 1
+          }
+
+          # The runner's IP is either accepted at once or filtered for good (some GitHub regions are): waiting never helps.
+          if scan_keys 2 8; then
+            echo "✅ Serveur joint en direct."
             exit 0
           fi
-          sudo apt-get update -qq && sudo apt-get install -y -qq openvpn
-          umask 077
-          printf '%s\n' "$OPENVPN_CONFIG" > "$RUNNER_TEMP/vpn.ovpn"
+
+          if [ -z "$OPENVPN_CONFIG" ]; then
+            echo "::error title=Serveur injoignable en SSH::L'IP de ce runner GitHub est probablement bloquée, et aucun profil OpenVPN n'est configuré pour cet environnement. Relancer le build (Re-run failed jobs) pour obtenir un autre runner."
+            exit 1
+          fi
+
+          echo "Serveur injoignable en direct, passage par le VPN."
+          # A stuck apt mirror once held a deployment until the job timeout
+          if ! sudo timeout 60 apt-get update -qq || ! sudo timeout 90 apt-get install -y -qq openvpn; then
+            echo "::error title=VPN indisponible::Installation d'OpenVPN impossible sur ce runner. Relancer le build (Re-run failed jobs)."
+            exit 1
+          fi
+          (umask 077 && printf '%s\n' "$OPENVPN_CONFIG" > "$RUNNER_TEMP/vpn.ovpn")
           # Older servers still push comp-lzo and AES-128-CBC, both refused by default since OpenVPN 2.6
           printf '%s\n' 'allow-compression asym' 'data-ciphers AES-256-GCM:AES-128-GCM:AES-128-CBC' 'data-ciphers-fallback AES-128-CBC' >> "$RUNNER_TEMP/vpn.ovpn"
           sudo openvpn --config "$RUNNER_TEMP/vpn.ovpn" --daemon --log /tmp/openvpn.log --writepid /tmp/openvpn.pid
@@ -130,35 +163,16 @@ jobs:
             sleep 2
           done
           if ! sudo grep -q 'Initialization Sequence Completed' /tmp/openvpn.log; then
-            sudo grep -E 'ERROR|error|failed' /tmp/openvpn.log | tail -10
-            echo "❌ Tunnel OpenVPN non établi."
+            sudo grep -E 'ERROR|error|failed' /tmp/openvpn.log | tail -10 || true
+            echo "::error title=VPN indisponible::Tunnel OpenVPN non établi. Relancer le build (Re-run failed jobs), et vérifier le VPN si l'erreur revient."
             exit 1
           fi
           echo "✅ Tunnel OpenVPN établi, IP de sortie : $(curl -s --max-time 10 https://api.ipify.org || echo inconnue)"
 
-      - name: Configuration de la clé SSH
-        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
-        with:
-          ssh-private-key: ${{ inputs.environment == 'staging' && secrets.SSH_PRIVATE_KEY_STAGING || secrets.SSH_PRIVATE_KEY_PROD }}
-
-      - name: Configuration des hôtes SSH connus
-        shell: bash
-        env:
-          SERVER_HOST: ${{ inputs.environment == 'staging' && secrets.SERVER_HOST_STAGING || secrets.SERVER_HOST_PROD }}
-          SSH_PORT: ${{ inputs.environment == 'staging' && (secrets.SSH_PORT_STAGING || '22') || (secrets.SSH_PORT_PROD || '22') }}
-        run: |
-          mkdir -p ~/.ssh
-          # A burst of deployments can leave the server silent for a while: no key means nothing to connect to yet.
-          for attempt in 1 2 3 4 5; do
-            KEYS="$(ssh-keyscan -T 15 -p "${SSH_PORT:-22}" -H "$SERVER_HOST" 2>/dev/null || true)"
-            if [ -n "$KEYS" ]; then
-              echo "$KEYS" >> ~/.ssh/known_hosts
-              exit 0
-            fi
-            [ "$attempt" -lt 5 ] && sleep "${KEYSCAN_RETRY_DELAY:-20}"
-          done
-          echo "❌ ssh-keyscan : le serveur n'a renvoyé aucune clé après 5 essais."
-          exit 1
+          if ! scan_keys 3 15; then
+            echo "::error title=Serveur injoignable en SSH::Aucune réponse du serveur, ni en direct ni par le VPN. Vérifier que le serveur est en ligne et qu'il accepte l'IP du VPN."
+            exit 1
+          fi
 
       - name: Déploiement et build
         shell: bash
